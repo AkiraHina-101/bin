@@ -2782,13 +2782,13 @@ proc ::hmm::sync_rows {} {
     # Rebuilding the table clears and restores the selection; those events are not user choices.
     set ::hmm_ui::syncingRows 1
     set code [catch sync_rows_base message options]
-    set ::hmm_ui::syncingRows 0
-    if {$code} {return -options $options $message}
+    if {$code} {set ::hmm_ui::syncingRows 0;return -options $options $message}
     if {[catch {::hmm_ui::component_assembly_draw} assemblyError]} {
         ::hmm_ui::warn "Could not read Assembly column: $assemblyError"
     }
     catch {::hmm_ui::component_name_alignment $::hmm::window.table.tree}
-    catch {::hmm_ui::component_name_sort_restore}
+    catch {::hmm_ui::component_order_restore}
+    set ::hmm_ui::syncingRows 0
     ::hmm_ui::mark_components
     ::hmm_ui::review_bar
     catch ::hmm_ui::align_later
@@ -2816,6 +2816,7 @@ proc ::hmm::load_model {} {
     if {[dict size $keep]} {set massCache $keep}
     if {[info exists ::hmm_apply::baselineModel] && [hm_info currentfile] ne $::hmm_apply::baselineModel} {
         set ::hmm_ui::nameHeaderSort {}
+        unset -nocomplain ::hmm_ui::componentRowOrder ::hmm_ui::legacySortPending ::hmm_ui::legacyHeaderPress
         set ::hmm_names::csvMaterial {}
         set ::hmm_names::csvModel ""
         set ::hmm_names::assignedCadMap {}
@@ -2902,8 +2903,7 @@ proc ::hmm::mass_job_done {} {
     ::hmm_ui::done "Mass done: [dict size $massCache] Components, [format %.1f [expr {$::hmm::massReadMs / 1000.0}]] s"
     catch {::hmm_ui::progress_end mass}
     set ::hmm_ui::massButtonText "Calculate"
-    if {$::hmm::sortColumn eq "mass" && (![info exists ::hmm_ui::nameHeaderSort] || $::hmm_ui::nameHeaderSort eq "")} {sort_rows 0}
-    catch ::hmm_ui::component_name_sort_restore
+    # Calculating mass changes the cells only, not the row order.
     catch ::hmm_ui::components_status
     if {[file exists [file join $::hmm::dataDir settings redraw_probe.on]] && ![info exists ::hmm_ui::redrawProbed]} {set ::hmm_ui::redrawProbed 1;after 1500 ::hmm_ui::redraw_probe_run}
 }
@@ -3492,6 +3492,8 @@ proc ::hmm_ui::component_name_sort_bind {tree} {
     if {"HMMNameHeaderSort" ni $tags} {
         bindtags $raw [linsert $tags 0 HMMNameHeaderSort]
         set ::hmm_ui::nameHeaderSort {}
+        unset -nocomplain ::hmm_ui::componentRowOrder
+        catch {component_order_restore}
     }
     bind HMMNameHeaderSort <ButtonPress-1> {if {[::hmm_ui::component_name_header_press %W %x %y]} {break}}
     bind HMMNameHeaderSort <ButtonRelease-1> {if {[::hmm_ui::component_name_header_release %W %x %y]} {break}}
@@ -3532,6 +3534,9 @@ proc ::hmm_ui::component_name_header_release {raw x y} {
         unset ::hmm_ui::legacyHeaderPress
         if {$raw eq $original && ![catch {component_header_hit $raw $x $y} target] && $target eq $col} {
             set ::hmm_ui::nameHeaderSort {}
+            # Let the existing native numeric/card header handler run, then save its result.
+            set ::hmm_ui::legacySortPending $raw
+            after idle [list after idle [list ::hmm_ui::component_legacy_sort_done $raw]]
         }
     }
     if {![info exists ::hmm_ui::nameHeaderPress]} {return 0}
@@ -3543,6 +3548,7 @@ proc ::hmm_ui::component_name_header_release {raw x y} {
     if {[catch {
         component_name_sort $raw $col $direction
         set ::hmm_ui::nameHeaderSort [list $field $direction]
+        component_order_capture
     } message]} {warn "Sort: $message"}
     return 1
 }
@@ -3553,15 +3559,81 @@ proc ::hmm_ui::component_name_sort {raw col direction} {
         catch {$raw column configure $c -arrow [expr {$c eq $col ? ($direction eq "increasing" ? "up" : "down") : "none"}]}
     }
 }
-proc ::hmm_ui::component_name_sort_restore {} {
-    if {![info exists ::hmm_ui::nameHeaderSort] || [llength $::hmm_ui::nameHeaderSort] != 2} {return}
-    lassign $::hmm_ui::nameHeaderSort field direction
+# A header click sorts once. Remember component IDs in the resulting order rather
+# than remembering the sort key for automatic sorting when data changes.
+proc ::hmm_ui::component_current_order {} {
     set tree $::hmm::window.table.tree
-    if {![info exists ::hmm_tree::state($tree,native)]} {return}
-    set native $::hmm_tree::state($tree,native)
     set raw $::hmm_tree::state($tree,raw)
-    set col [$native column id $field]
-    if {$col ne "" && [$raw column cget $col -visible]} {component_name_sort $raw $col $direction}
+    set byItem {}
+    dict for {cid item} $::hmm_tree::state($tree,rows) {dict set byItem $item $cid}
+    set visible {}
+    foreach item [$raw item children root] {
+        if {![dict exists $byItem $item]} {continue}
+        if {![catch {$raw item cget $item -visible} shown] && !$shown} {continue}
+        lappend visible [dict get $byItem $item]
+    }
+    return $visible
+}
+proc ::hmm_ui::component_order_capture {} {
+    variable componentRowOrder
+    set visible [component_current_order]
+    if {![info exists componentRowOrder]} {set componentRowOrder {}}
+    # Sort visible rows only; if a filter hides rows, preserve their positions.
+    set visibleSet {};foreach cid $visible {dict set visibleSet $cid 1}
+    set known {};set next {};set i 0
+    foreach cid $componentRowOrder {
+        if {![dict exists $::hmm::components $cid]} {continue}
+        if {[dict exists $visibleSet $cid]} {set cid [lindex $visible $i];incr i}
+        if {![dict exists $known $cid]} {lappend next $cid;dict set known $cid 1}
+    }
+    foreach cid [lrange $visible $i end] {
+        if {![dict exists $known $cid]} {lappend next $cid;dict set known $cid 1}
+    }
+    set componentRowOrder $next
+}
+proc ::hmm_ui::component_legacy_sort_done {raw} {
+    if {![info exists ::hmm_ui::legacySortPending] || $::hmm_ui::legacySortPending ne $raw} {return}
+    unset ::hmm_ui::legacySortPending
+    set tree $::hmm::window.table.tree
+    if {[info exists ::hmm_tree::state($tree,raw)] && $::hmm_tree::state($tree,raw) eq $raw && [winfo exists $raw]} {
+        catch {component_order_capture}
+    }
+}
+proc ::hmm_ui::component_order_restore {} {
+    variable componentRowOrder
+    set tree $::hmm::window.table.tree
+    if {![info exists ::hmm_tree::state($tree,raw)] || ![info exists ::hmm_tree::state($tree,rows)]} {return}
+    set raw $::hmm_tree::state($tree,raw)
+    if {[info exists ::hmm_ui::legacySortPending] && $::hmm_ui::legacySortPending eq $raw} {return}
+    if {[info exists ::hmm_ui::legacyHeaderPress] && [lindex $::hmm_ui::legacyHeaderPress 0] eq $raw} {return}
+    set current [component_current_order]
+    if {![info exists componentRowOrder]} {set componentRowOrder {}}
+    set next {};set known {}
+    foreach cid [concat $componentRowOrder $current] {
+        if {[dict exists $::hmm::components $cid] && ![dict exists $known $cid]} {
+            lappend next $cid;dict set known $cid 1
+        }
+    }
+    set componentRowOrder $next
+    set rows $::hmm_tree::state($tree,rows)
+    set visible {};foreach cid $current {dict set visible $cid 1}
+    set wanted {};foreach cid $next {if {[dict exists $visible $cid]} {lappend wanted $cid}}
+    # Restore exact ID sequence, without re-sorting by edited values. Pure text changes
+    # normally need no moves. Item IDs and selections are not recreated here.
+    if {$wanted ne $current} {
+        foreach cid $wanted {$raw item lastchild root [dict get $rows $cid]}
+    }
+    # The last header arrow describes the last explicit click, not a live sort mode.
+    if {[info exists ::hmm_ui::nameHeaderSort] && [llength $::hmm_ui::nameHeaderSort] == 2} {
+        lassign $::hmm_ui::nameHeaderSort field direction
+        set native $::hmm_tree::state($tree,native)
+        set col [$native column id $field]
+        if {$col ne ""} {
+            foreach c [$raw column list] {
+                catch {$raw column configure $c -arrow [expr {$c eq $col ? ($direction eq "increasing" ? "up" : "down") : "none"}]}
+            }
+        }
+    }
 }
 # Keep this read-only display column outside the component adapter's positional row values.
 # Native memberships can overlap, so show every direct Assembly name for a Component.
@@ -5390,6 +5462,13 @@ proc ::hmm_ui::renumber_images {map} {
 proc ::hmm_ui::renumber_run {cids} {
     set plan [renumber_plan $cids $::hmm_ui::renStart $::hmm_ui::renEnd $::hmm_ui::renStep $::hmm_ui::renProps $::hmm_ui::renMats]
     renumber_execute $plan
+    if {[info exists ::hmm_ui::componentRowOrder]} {
+        set ordered {}
+        foreach cid $::hmm_ui::componentRowOrder {
+            lappend ordered [expr {[dict exists $plan comps $cid] ? [dict get $plan comps $cid] : $cid}]
+        }
+        set ::hmm_ui::componentRowOrder $ordered
+    }
     set remapped {}
     foreach cid [dict keys $::hmm_ui::componentSubset] {
         if {[dict exists $plan comps $cid]} {set cid [dict get $plan comps $cid]}
