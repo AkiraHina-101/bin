@@ -3621,7 +3621,11 @@ proc ::hmm_ui::component_name_header_release {raw x y} {
         component_column_sort $raw $col $field $direction
         set ::hmm_ui::nameHeaderSort [list $field $direction]
         component_order_capture
-    } message]} {warn "Sort: $message"}
+    } message]} {
+        warn "Sort: $message"
+    } else {
+        done "Sorted [$raw column cget $col -text] ($direction)"
+    }
     return 1
 }
 proc ::hmm_ui::sort_arrows {raw col direction} {
@@ -3648,7 +3652,9 @@ proc ::hmm_ui::component_numeric_sort {tree field direction type} {
     foreach cid [component_current_order] {
         set value [lindex [$tree item $cid -values] $index]
         if {$type eq "integer"} {
-            set valid [string is wideinteger -strict $value]
+            # IDs are decimal, including a value displayed with zero padding.
+            set value [string trim $value]
+            set valid [expr {[regexp {^[+-]?[0-9]+$} $value] && [scan $value %ld value] == 1}]
         } else {
             set valid [expr {[string is double -strict $value] && ![string match -nocase *nan* $value]}]
         }
@@ -5215,7 +5221,11 @@ proc ::hmm_ui::names_header_release {raw x y} {
         set direction [expr {[$raw column cget $col -arrow] eq "up" ? "decreasing" : "increasing"}]
         $raw item sort root -column $col -dictionary -$direction
         sort_arrows $raw $col $direction
-    } message]} {warn "Sort: $message"}
+    } message]} {
+        warn "Sort: $message"
+    } else {
+        done "Sorted [$raw column cget $col -text] ($direction)"
+    }
     return 1
 }
 proc ::hmm_ui::names_buttons_update {} {
